@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -82,7 +83,6 @@ func startHTTPServer(config *Config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var errorGroup errgroup.Group
 	httpMux := http.NewServeMux()
 	httpServer := &http.Server{
 		Addr:    config.McpProxy.Addr,
@@ -91,6 +91,17 @@ func startHTTPServer(config *Config) error {
 	info := mcp.Implementation{
 		Name: config.McpProxy.Name,
 	}
+
+	type clientEntry struct {
+		name         string
+		client       *Client
+		server       *Server
+		clientConfig *MCPClientConfigV2
+	}
+
+	var mu sync.Mutex
+	var entries []clientEntry
+	var eg errgroup.Group
 
 	for name, clientConfig := range config.McpServers {
 		if clientConfig.Options.Disabled {
@@ -101,13 +112,13 @@ func startHTTPServer(config *Config) error {
 		if err != nil {
 			return err
 		}
-		server, err := newMCPServer(name, config.McpProxy, clientConfig)
+		srv, err := newMCPServer(name, config.McpProxy, clientConfig)
 		if err != nil {
 			return err
 		}
-		errorGroup.Go(func() error {
+		eg.Go(func() error {
 			log.Printf("<%s> Connecting", name)
-			addErr := mcpClient.addToMCPServer(ctx, info, server.mcpServer)
+			addErr := mcpClient.addToMCPServer(ctx, info, srv.mcpServer)
 			if addErr != nil {
 				log.Printf("<%s> Failed to add client to server: %v", name, addErr)
 				if clientConfig.Options.PanicIfInvalid.OrElse(false) {
@@ -116,39 +127,69 @@ func startHTTPServer(config *Config) error {
 				return nil
 			}
 			log.Printf("<%s> Connected", name)
-
-			middlewares := make([]MiddlewareFunc, 0)
-			middlewares = append(middlewares, recoverMiddleware(name))
-			if clientConfig.Options.LogEnabled.OrElse(false) {
-				middlewares = append(middlewares, loggerMiddleware(name))
-			}
-			if len(clientConfig.Options.AuthTokens) > 0 {
-				middlewares = append(middlewares, newAuthMiddleware(clientConfig.Options.AuthTokens))
-			}
-			mcpRoute := path.Join(baseURL.Path, name)
-			if !strings.HasPrefix(mcpRoute, "/") {
-				mcpRoute = "/" + mcpRoute
-			}
-			if !strings.HasSuffix(mcpRoute, "/") {
-				mcpRoute += "/"
-			}
-			log.Printf("<%s> Handling requests at %s", name, mcpRoute)
-			httpMux.Handle(mcpRoute, chainMiddleware(server.handler, middlewares...))
-			httpServer.RegisterOnShutdown(func() {
-				log.Printf("<%s> Shutting down", name)
-				_ = mcpClient.Close()
-			})
+			mu.Lock()
+			entries = append(entries, clientEntry{name, mcpClient, srv, clientConfig})
+			mu.Unlock()
 			return nil
 		})
 	}
 
-	go func() {
-		err := errorGroup.Wait()
-		if err != nil {
-			log.Fatalf("Failed to add clients: %v", err)
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	log.Printf("All clients initialized")
+
+	for _, e := range entries {
+		middlewares := []MiddlewareFunc{recoverMiddleware(e.name)}
+		if e.clientConfig.Options.LogEnabled.OrElse(false) {
+			middlewares = append(middlewares, loggerMiddleware(e.name))
 		}
-		log.Printf("All clients initialized")
-	}()
+		if len(e.clientConfig.Options.AuthTokens) > 0 {
+			middlewares = append(middlewares, newAuthMiddleware(e.clientConfig.Options.AuthTokens))
+		}
+		mcpRoute := path.Join(baseURL.Path, e.name)
+		if !strings.HasPrefix(mcpRoute, "/") {
+			mcpRoute = "/" + mcpRoute
+		}
+		if !strings.HasSuffix(mcpRoute, "/") {
+			mcpRoute += "/"
+		}
+		log.Printf("<%s> Handling requests at %s", e.name, mcpRoute)
+		httpMux.Handle(mcpRoute, chainMiddleware(e.server.handler, middlewares...))
+		httpServer.RegisterOnShutdown(func() {
+			log.Printf("<%s> Shutting down", e.name)
+			_ = e.client.Close()
+		})
+	}
+
+	if len(entries) > 0 {
+		aggClientConfig := &MCPClientConfigV2{Options: config.McpProxy.Options}
+		aggServer, err := newMCPServer("_all", config.McpProxy, aggClientConfig)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if aErr := e.client.addPrefixedToolsToServer(ctx, aggServer.mcpServer, e.name+"_"); aErr != nil {
+				log.Printf("<_all> Failed to aggregate tools from %s: %v", e.name, aErr)
+			}
+		}
+		aggRoute := path.Join(baseURL.Path, "_all")
+		if !strings.HasPrefix(aggRoute, "/") {
+			aggRoute = "/" + aggRoute
+		}
+		if !strings.HasSuffix(aggRoute, "/") {
+			aggRoute += "/"
+		}
+		aggMiddlewares := []MiddlewareFunc{recoverMiddleware("_all")}
+		if config.McpProxy.Options.LogEnabled.OrElse(false) {
+			aggMiddlewares = append(aggMiddlewares, loggerMiddleware("_all"))
+		}
+		if len(config.McpProxy.Options.AuthTokens) > 0 {
+			aggMiddlewares = append(aggMiddlewares, newAuthMiddleware(config.McpProxy.Options.AuthTokens))
+		}
+		log.Printf("<_all> Handling requests at %s", aggRoute)
+		httpMux.Handle(aggRoute, chainMiddleware(aggServer.handler, aggMiddlewares...))
+	}
 
 	go func() {
 		log.Printf("Starting %s server", config.McpProxy.Type)

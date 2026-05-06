@@ -144,40 +144,41 @@ func (c *Client) startPingTask(ctx context.Context) {
 	}
 }
 
+func (c *Client) buildToolFilter() func(string) bool {
+	if c.options == nil || c.options.ToolFilter == nil || len(c.options.ToolFilter.List) == 0 {
+		return func(string) bool { return true }
+	}
+	filterSet := make(map[string]struct{})
+	mode := ToolFilterMode(strings.ToLower(string(c.options.ToolFilter.Mode)))
+	for _, toolName := range c.options.ToolFilter.List {
+		filterSet[toolName] = struct{}{}
+	}
+	switch mode {
+	case ToolFilterModeAllow:
+		return func(toolName string) bool {
+			_, inList := filterSet[toolName]
+			if !inList {
+				log.Printf("<%s> Ignoring tool %s as it is not in allow list", c.name, toolName)
+			}
+			return inList
+		}
+	case ToolFilterModeBlock:
+		return func(toolName string) bool {
+			_, inList := filterSet[toolName]
+			if inList {
+				log.Printf("<%s> Ignoring tool %s as it is in block list", c.name, toolName)
+			}
+			return !inList
+		}
+	default:
+		log.Printf("<%s> Unknown tool filter mode: %s, skipping tool filter", c.name, mode)
+		return func(string) bool { return true }
+	}
+}
+
 func (c *Client) addToolsToServer(ctx context.Context, mcpServer *server.MCPServer) error {
 	toolsRequest := mcp.ListToolsRequest{}
-	filterFunc := func(toolName string) bool {
-		return true
-	}
-
-	if c.options != nil && c.options.ToolFilter != nil && len(c.options.ToolFilter.List) > 0 {
-		filterSet := make(map[string]struct{})
-		mode := ToolFilterMode(strings.ToLower(string(c.options.ToolFilter.Mode)))
-		for _, toolName := range c.options.ToolFilter.List {
-			filterSet[toolName] = struct{}{}
-		}
-		switch mode {
-		case ToolFilterModeAllow:
-			filterFunc = func(toolName string) bool {
-				_, inList := filterSet[toolName]
-				if !inList {
-					log.Printf("<%s> Ignoring tool %s as it is not in allow list", c.name, toolName)
-				}
-				return inList
-			}
-		case ToolFilterModeBlock:
-			filterFunc = func(toolName string) bool {
-				_, inList := filterSet[toolName]
-				if inList {
-					log.Printf("<%s> Ignoring tool %s as it is in block list", c.name, toolName)
-				}
-				return !inList
-			}
-		default:
-			log.Printf("<%s> Unknown tool filter mode: %s, skipping tool filter", c.name, mode)
-		}
-	}
-
+	filterFunc := c.buildToolFilter()
 	for {
 		tools, err := c.client.ListTools(ctx, toolsRequest)
 		if err != nil {
@@ -201,7 +202,39 @@ func (c *Client) addToolsToServer(ctx context.Context, mcpServer *server.MCPServ
 		}
 		toolsRequest.Params.Cursor = tools.NextCursor
 	}
+	return nil
+}
 
+func (c *Client) addPrefixedToolsToServer(ctx context.Context, mcpServer *server.MCPServer, prefix string) error {
+	toolsRequest := mcp.ListToolsRequest{}
+	filterFunc := c.buildToolFilter()
+	for {
+		tools, err := c.client.ListTools(ctx, toolsRequest)
+		if err != nil {
+			return err
+		}
+		if tools == nil {
+			return fmt.Errorf("<%s> ListTools returned nil response without error", c.name)
+		}
+		if len(tools.Tools) == 0 {
+			break
+		}
+		for _, tool := range tools.Tools {
+			if filterFunc(tool.Name) {
+				originalName := tool.Name
+				tool.Name = prefix + tool.Name
+				log.Printf("<%s> Adding tool %s to aggregate", c.name, tool.Name)
+				mcpServer.AddTool(tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					req.Params.Name = originalName
+					return c.client.CallTool(ctx, req)
+				})
+			}
+		}
+		if tools.NextCursor == "" {
+			break
+		}
+		toolsRequest.Params.Cursor = tools.NextCursor
+	}
 	return nil
 }
 
