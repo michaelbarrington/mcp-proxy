@@ -52,8 +52,10 @@ const (
 type ToolFilterMode string
 
 const (
-	ToolFilterModeAllow ToolFilterMode = "allow"
-	ToolFilterModeBlock ToolFilterMode = "block"
+	ToolFilterModeAllow    ToolFilterMode = "allow"
+	ToolFilterModeBlock    ToolFilterMode = "block"
+	ToolFilterModeAllowReg ToolFilterMode = "allow_reg"
+	ToolFilterModeBlockReg ToolFilterMode = "block_reg"
 )
 
 type ToolFilterConfig struct {

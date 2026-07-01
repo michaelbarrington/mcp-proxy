@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -154,6 +155,46 @@ func (c *Client) buildToolFilter() func(string) bool {
 		filterSet[toolName] = struct{}{}
 	}
 	switch mode {
+	case ToolFilterModeAllowReg:
+		// Compile all regex patterns upfront
+		regexPatterns := make([]*regexp.Regexp, 0, len(filterSet))
+		for pattern := range filterSet {
+			re, err := regexp.Compile(pattern)
+			if err != nil {
+				log.Printf("<%s> Invalid regex pattern '%s' in allow list: %v", c.name, pattern, err)
+				continue
+			}
+			regexPatterns = append(regexPatterns, re)
+		}
+		return func(toolName string) bool {
+			for _, re := range regexPatterns {
+				if re.MatchString(toolName) {
+					return true
+				}
+			}
+			log.Printf("<%s> Ignoring tool %s as it does not match any allow regex patterns", c.name, toolName)
+			return false
+		}
+	case ToolFilterModeBlockReg:
+		// Compile all regex patterns upfront
+		regexPatterns := make([]*regexp.Regexp, 0, len(filterSet))
+		for pattern := range filterSet {
+			re, err := regexp.Compile(pattern)
+			if err != nil {
+				log.Printf("<%s> Invalid regex pattern '%s' in block list: %v", c.name, pattern, err)
+				continue
+			}
+			regexPatterns = append(regexPatterns, re)
+		}
+		return func(toolName string) bool {
+			for _, re := range regexPatterns {
+				if re.MatchString(toolName) {
+					log.Printf("<%s> Ignoring tool %s as it matches block regex pattern", c.name, toolName)
+					return false
+				}
+			}
+			return true
+		}
 	case ToolFilterModeAllow:
 		return func(toolName string) bool {
 			_, inList := filterSet[toolName]
